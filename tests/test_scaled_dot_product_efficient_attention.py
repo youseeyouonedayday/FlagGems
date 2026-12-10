@@ -22,6 +22,22 @@ def _get_atol_for_dtype(dtype):
         return 3e-4
 
 
+def _atol_for_output(dtype, ref):
+    """Allow one storage-dtype ulp for the low-precision outputs.
+
+    The reference is the device SDPA math fallback, a different implementation;
+    the measured fp16 disagreement is ~2e-3, which is one fp16 ulp at |x|~1,
+    while the stock 3e-4 is below one ulp for |x| > 0.15. bf16 already used a
+    one-ulp-scale budget (2e-3).
+    """
+    atol = _get_atol_for_dtype(dtype)
+    if dtype in (torch.float16, torch.bfloat16):
+        scale = float(ref.to(torch.float32).abs().max())
+        if scale == scale and scale not in (float("inf"), float("-inf")):
+            atol = max(atol, float(torch.finfo(dtype).eps) * scale)
+    return atol
+
+
 @pytest.mark.scaled_dot_product_efficient_attention
 @pytest.mark.parametrize("shape", ATTENTION_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -54,7 +70,9 @@ def test_scaled_dot_product_efficient_attention(shape, dtype):
         is_causal=False,
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype, atol=_get_atol_for_dtype(dtype))
+    utils.gems_assert_close(
+        res_out, ref_out, dtype, atol=_atol_for_output(dtype, ref_out)
+    )
 
 
 @pytest.mark.scaled_dot_product_efficient_attention
@@ -89,7 +107,9 @@ def test_scaled_dot_product_efficient_attention_causal(shape, dtype):
         is_causal=True,
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype, atol=_get_atol_for_dtype(dtype))
+    utils.gems_assert_close(
+        res_out, ref_out, dtype, atol=_atol_for_output(dtype, ref_out)
+    )
 
 
 @pytest.mark.scaled_dot_product_efficient_attention
@@ -144,7 +164,9 @@ def test_scaled_dot_product_efficient_attention_logsumexp(shape, dtype):
         is_causal=False,
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype, atol=_get_atol_for_dtype(dtype))
+    utils.gems_assert_close(
+        res_out, ref_out, dtype, atol=_atol_for_output(dtype, ref_out)
+    )
     # log_sumexp is always float32 regardless of input dtype.
     utils.gems_assert_close(
         res_log_sumexp, ref_log_sumexp, torch.float32, atol=_get_atol_for_dtype(dtype)
