@@ -410,8 +410,89 @@ def _ref_input(inp):
     or bf16 forward kernel. On device it keeps the input dtype, so the
     reference saturates exactly where the kernel does and the extreme value
     ranges stay meaningful.
+
+    fp32 is an exception: the CPU kernel already accumulates in fp32, exactly
+    like the candidate. Upcasting it to fp64 changes the extreme-range result
+    from the native fp32 overflow (inf) to a finite double sum and makes a
+    correct fp32 kernel look wrong; keep the reference in fp32 there.
     """
+    if inp.dtype == torch.float32:
+        return utils.to_reference(inp)
     return utils.to_reference(inp, utils.TO_CPU)
+
+
+def _forward_oracle(inp, target, reduction):
+    """Transcription of the documented native loss for the extreme ranges.
+
+    Under --ref cpu the harness upcasts fp16/bf16 references to fp64, but the
+    native kernel evaluates the hinge in the *input* dtype and accumulates in
+    at::acc_type (fp32). At the dtype-bound value ranges the upcast reference
+    is finite while the input-dtype hinge saturates to inf, so the aten CPU
+    reference cannot serve as an oracle there. This vectorised re-association
+    implements the documented contract instead: hinge in the input dtype,
+    accumulation in fp32 (fp64 only for fp64 inputs), one rounding at the end.
+    """
+    rows, classes = _class_rows(tuple(inp.shape))
+    x = utils.to_reference(inp.detach()).reshape(rows, classes)
+    t = utils.to_reference(target.detach()).reshape(rows, classes)
+    acc = torch.float64 if inp.dtype == torch.float64 else torch.float32
+
+    ids = torch.arange(classes, device=t.device)
+    neg = t < 0
+    first_neg = torch.where(
+        neg.any(dim=1),
+        neg.to(torch.uint8).argmax(dim=1),
+        torch.full((rows,), classes, dtype=torch.long, device=t.device),
+    )
+    valid = (ids[None, :] < first_neg[:, None]) & (t >= 0) & (t < classes)
+    mult = torch.zeros((rows, classes), dtype=acc, device=x.device)
+    mult.scatter_add_(1, torch.where(valid, t, torch.zeros_like(t)), valid.to(acc))
+    nt = ~(mult > 0)
+
+    total = torch.zeros((rows,), dtype=acc, device=x.device)
+    # CPU torch dispatches every tiny op across all cores; with 128 cores and
+    # many small tiles that dominates. Cap the pool and use large tiles.
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(min(prev_threads, 8))
+    try:
+        d_chunk = min(classes, 128)
+        row_chunk = max(1, (2 << 20) // (classes * d_chunk))
+        for r0 in range(0, rows, row_chunk):
+            r1 = min(r0 + row_chunk, rows)
+            xr, tr, vr, ntr = x[r0:r1], t[r0:r1], valid[r0:r1], nt[r0:r1]
+            x_t = xr.gather(1, torch.where(vr, tr, torch.zeros_like(tr)))
+            base = 1.0 - x_t  # evaluated in the input dtype, like the kernel
+            for d0 in range(0, classes, d_chunk):
+                d1 = min(d0 + d_chunk, classes)
+                marg = base[:, :, None] + xr[:, None, d0:d1]
+                keep = vr[:, :, None] & ntr[:, None, d0:d1]
+                terms = torch.where(keep & (marg > 0), marg.to(acc), 0)
+                total[r0:r1] += terms.sum(dim=(1, 2))
+    finally:
+        torch.set_num_threads(prev_threads)
+
+    row_loss = total / classes
+    if reduction == 0:
+        if rows == 0:
+            return torch.empty((0,), dtype=inp.dtype)
+        return row_loss[0] if inp.dim() <= 1 else row_loss.to(inp.dtype)
+    if reduction == 1:
+        # The kernel accumulates the unrounded rows in acc type, then divides;
+        # this can overflow to inf at the extreme ranges exactly like the kernel.
+        return (row_loss.sum() / rows).to(inp.dtype)
+    return row_loss.sum().to(inp.dtype)
+
+
+def _reference_forward(inp, target, reduction):
+    dtype = inp.dtype
+    if (
+        utils.TO_CPU
+        and dtype in (torch.float16, torch.bfloat16)
+        and inp.numel()
+        and inp.abs().max().item() > torch.finfo(dtype).max * 0.5
+    ):
+        return _forward_oracle(inp, target, reduction)
+    return _ATEN_OP(_ref_input(inp), utils.to_reference(target), reduction)
 
 
 def _reduce_dim(shape, reduction):
@@ -520,10 +601,8 @@ def test_multilabel_margin_loss(shape, value_range, reduction, dtype):
     _skip_extreme_on_cpu(value_range)
     inp = _make_input(dtype, shape, value_range)
     target = _make_target(shape)
-    ref_inp = _ref_input(inp)
-    ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target, reduction)
+    ref_out = _reference_forward(inp, target, reduction)
     res_out = flag_gems.multilabel_margin_loss(inp, target, reduction)
 
     assert res_out.shape == ref_out.shape
@@ -540,10 +619,8 @@ def test_multilabel_margin_loss_target_patterns(pattern, value_range, reduction,
     shape = MML_MAIN_SHAPE
     inp = _make_input(dtype, shape, value_range)
     target = _make_target(shape, pattern)
-    ref_inp = _ref_input(inp)
-    ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target, reduction)
+    ref_out = _reference_forward(inp, target, reduction)
     res_out = flag_gems.multilabel_margin_loss(inp, target, reduction)
 
     _assert_close(res_out, ref_out, shape, reduction)
@@ -559,10 +636,8 @@ def test_multilabel_margin_loss_default_reduction(shape, value_range, dtype):
     # produce a 0-dim result.
     inp = _make_input(dtype, shape, value_range)
     target = _make_target(shape)
-    ref_inp = _ref_input(inp)
-    ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target)
+    ref_out = _reference_forward(inp, target, 1)
     res_out = flag_gems.multilabel_margin_loss(inp, target)
 
     assert res_out.shape == ()
@@ -685,10 +760,8 @@ def test_multilabel_margin_loss_backward_duplicate_targets(
     values = _make_input(dtype, shape, value_range)
     res_inp = values.clone().requires_grad_(True)
     target = _make_target(shape, pattern)
-    ref_inp = _ref_input(values)
-    ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target, reduction)
+    ref_out = _reference_forward(values, target, reduction)
     res_out = flag_gems.multilabel_margin_loss(res_inp, target, reduction)
 
     _assert_close(res_out, ref_out, shape, reduction)
