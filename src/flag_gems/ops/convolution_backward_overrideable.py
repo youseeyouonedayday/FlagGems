@@ -17,6 +17,7 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
 from flag_gems.ops.conv2d import conv2d_backward_kernel_weight
 from flag_gems.ops.conv_transpose2d import conv_transpose2d
@@ -142,6 +143,7 @@ def _conv2d_grad_weight(
         padding_width,
         dilation_height,
         dilation_width,
+        ACCUM_DTYPE=(tl.float64 if out_grad.dtype == torch.float64 else tl.float32),
     )
     return grad_weight
 
