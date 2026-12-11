@@ -75,6 +75,13 @@ def test_fake_quantize_learnable_per_tensor_affine_backward(
     ref_grad = utils.to_reference(grad_t)
     ref_scale = utils.to_reference(scale_t)
     ref_zero_point = utils.to_reference(zero_point_t)
+    # The ATen reference requires float32 inputs on every backend ("Expected
+    # X.scalar_type() == ScalarType::Float"), so give it the same exact
+    # bf16->fp32 upcast the kernel performs internally.
+    if ref_self.dtype == torch.bfloat16:
+        ref_self = ref_self.float()
+        ref_scale = ref_scale.float()
+        ref_zero_point = ref_zero_point.float()
 
     ref_out = _reference_backward(
         ref_grad, ref_self, ref_scale, ref_zero_point, quant_min, quant_max, grad_factor
@@ -122,6 +129,12 @@ def test_fake_quantize_learnable_per_tensor_affine_backward_clamped(shape, dtype
     ref_grad = utils.to_reference(grad_t)
     ref_scale = utils.to_reference(scale_t)
     ref_zero_point = utils.to_reference(zero_point_t)
+    # The ATen reference requires float32 inputs on every backend; give it the
+    # same exact bf16->fp32 upcast the kernel performs internally.
+    if ref_self.dtype == torch.bfloat16:
+        ref_self = ref_self.float()
+        ref_scale = ref_scale.float()
+        ref_zero_point = ref_zero_point.float()
 
     ref_out = _reference_backward(
         ref_grad, ref_self, ref_scale, ref_zero_point, quant_min, quant_max, grad_factor
