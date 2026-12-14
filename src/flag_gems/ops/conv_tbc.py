@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.device_info import get_max_shared_memory
+
 logger = logging.getLogger(__name__)
 
 # aten::conv_tbc as an implicit GEMM over flattened output rows M = Tout*B and
@@ -249,6 +251,27 @@ def _conv_tbc(input, weight, bias, pad, out):
     block_m = 128 if M <= 128 else 64
     num_warps = 8 if block_m == 128 else 4
 
+    # The tile/stage choice below is tuned on a large-smem part. Cap it to the
+    # device budget: a 64x128x128 fp32 pipeline needs 96 KB per stage, which a
+    # 64 KB device (Hygon) rejects outright. Halve BLOCK_K until one stage fits,
+    # then drop num_stages until the pipeline fits.
+    elem_size = input.element_size()
+    smem_limit = get_max_shared_memory()
+
+    def _fits(bm, bk, bn, stages):
+        if not smem_limit:
+            return True
+        return (bm * bk + bk * bn) * elem_size * stages <= smem_limit
+
+    if smem_limit:
+        while block_k > 16 and not _fits(block_m, block_k, block_n, 1):
+            block_k //= 2
+
+    def _cap_stages(stages):
+        while stages > 1 and not _fits(block_m, block_k, block_n, stages):
+            stages -= 1
+        return stages
+
     nb_m = triton.cdiv(M, block_m)
     nb_n = triton.cdiv(Cout, block_n)
 
@@ -279,7 +302,7 @@ def _conv_tbc(input, weight, bias, pad, out):
             Cin % block_k != 0,
             Cout % block_n != 0,
             num_warps=num_warps,
-            num_stages=3 if num_warps == 4 else 2,
+            num_stages=_cap_stages(3 if num_warps == 4 else 2),
         )
 
     n_boundary = lo + nb_m - hi
@@ -304,7 +327,7 @@ def _conv_tbc(input, weight, bias, pad, out):
             Cin % block_k != 0,
             Cout % block_n != 0,
             num_warps=num_warps,
-            num_stages=2,
+            num_stages=_cap_stages(2),
         )
     return out
 
